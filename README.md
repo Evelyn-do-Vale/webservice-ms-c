@@ -97,11 +97,11 @@ Construir uma **API de extração de texto e dados estruturados** consumida por 
 
 ## Marcos de entrega que envolvem este repositório
 
-| Aula | Marco | O que deve estar funcionando |
+| Etapa | Marco | O que deve estar funcionando |
 |---|---|---|
-| **32** | MS-C — WebSocket | Progresso ao vivo página a página, autorização por canal e cliente de demonstração |
-| **35** | Integração | Os três serviços operando juntos, com demonstração de processamento fora do ciclo da requisição, retomada por página e limpeza de tarefa interrompida na subida |
-| **40** | Apresentação | Demonstração funcional ponta a ponta |
+| **5** | MS-C — WebSocket | Progresso ao vivo página a página, autorização por canal e cliente de demonstração |
+| **6** | Integração | Os três serviços operando juntos, com demonstração de processamento fora do ciclo da requisição, retomada por página e limpeza de tarefa interrompida na subida |
+| **7** | Apresentação | Demonstração funcional ponta a ponta |
 
 Os marcos completos do projeto estão na seção 11 do [RFP](docs/RFP.md).
 
