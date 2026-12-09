@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ws11}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ws11}
+      POSTGRES_DB: ${POSTGRES_DB:-ws11_ocr}
+    ports:
+      - "${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - ws11_ms_c_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ws11}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ws11}:${POSTGRES_PASSWORD:-ws11}@db:5432/${POSTGRES_DB:-ws11_ocr}?schema=public
+    ports:
+      - "${PORT:-3002}:3002"
+    # Sobe isolado: aplica o schema no PRÓPRIO banco. Ao integrar com o
+    # MS-A (mesmo Postgres), troque para só `node dist/main.js` — quem
+    # já é dono da estrutura de dados é o MS-A.
+    command: >
+      sh -c "npx prisma migrate deploy && node dist/main.js"
+
+volumes:
+  ws11_ms_c_pgdata:

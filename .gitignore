@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+*.log
+# artefatos de teste
+gql.json
+corpo.json

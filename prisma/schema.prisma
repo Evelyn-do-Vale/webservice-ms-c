@@ -1,0 +1,364 @@
+// Schema Prisma — WS-11 API de Reconhecimento Óptico de Caracteres
+//
+// ⚠️ Este arquivo é uma CÓPIA do schema.prisma do MS-A (mesmo banco
+// Postgres, seção 3 do RFP: "Eles compartilham o domínio, mas sobem, são
+// testados e são avaliados separadamente"). O MS-B não roda migrations
+// (isso é responsabilidade do MS-A, que é quem "dono" da estrutura de
+// dados) — aqui só usamos `prisma generate` para ter o Client tipado.
+// Qualquer mudança de modelo deve ser feita no MS-A e replicada aqui.
+//
+// Os models User/Session/Account/Verification seguem a convenção de
+// tabelas do BetterAuth (adapter Prisma). O MS-B não expõe rotas de
+// cadastro/login (seção 5.2 do RFP) — só lê essas tabelas para validar
+// sessão/chave de API.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────── BetterAuth ─────────────────────────
+// Schema no formato que o BetterAuth espera com o adapter Prisma
+// (https://better-auth.com — adapter "prisma"). `papel` é um campo
+// adicional nosso (additionalFields), fora do padrão da lib, usado para
+// distinguir `user` de `revisor` (seção 5.4 do RFP).
+
+enum Papel {
+  user
+  revisor
+}
+
+model User {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  papel         Papel    @default(user)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions Session[]
+  accounts Account[]
+
+  documentos       Documento[]
+  tarefas          Tarefa[]
+  gabaritos        Gabarito[]
+  chaves           ChaveApi[]
+  webhooks         Webhook[]
+  acessosDocumento AcessoDocumento[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.Uuid
+  expiresAt DateTime
+  token     String   @unique
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @default(uuid()) @db.Uuid
+  issuer             String
+  accountId             String
+  providerId            String
+  userId                String    @db.Uuid
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@map("account")
+}
+
+model Verification {
+  id         String    @id @default(uuid()) @db.Uuid
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime? @default(now())
+  updatedAt  DateTime? @updatedAt
+
+  @@map("verification")
+}
+
+// ───────────────────────── Enums de domínio ─────────────────────────
+
+enum EstadoTarefa {
+  PENDENTE
+  PROCESSANDO
+  CONCLUIDO
+  CONCLUIDO_COM_REVISAO_PENDENTE
+  FALHO
+  FALHO_DEFINITIVO
+  EXPIRADO
+  CANCELADO
+}
+
+enum EstadoPagina {
+  PENDENTE
+  PROCESSANDO
+  CONCLUIDA
+  FALHA
+}
+
+enum TipoFalha {
+  TRANSITORIA
+  PERMANENTE
+}
+
+enum TipoBloco {
+  PARAGRAFO
+  LINHA
+  PALAVRA
+  TABELA
+  ASSINATURA
+}
+
+enum EscopoChave {
+  LEITURA
+  LEITURA_ESCRITA
+}
+
+enum EventoWebhook {
+  TAREFA_CONCLUIDA
+  TAREFA_REVISAO_PENDENTE
+  TAREFA_FALHOU
+  TAREFA_EXPIRADA
+  PAGINA_CONCLUIDA
+  CAMPO_REVISADO
+}
+
+// ───────────────────────── Domínio principal ─────────────────────────
+
+model Documento {
+  id                String   @id @default(uuid()) @db.Uuid
+  donoId            String   @db.Uuid
+  dono              User     @relation(fields: [donoId], references: [id])
+  nomeOriginal      String
+  tipoMime          String
+  tamanhoBytes       Int
+  resolucaoLargura  Int?
+  resolucaoAltura   Int?
+  caminhoArquivo    String
+  hashArquivo       String
+  tipoClassificado  String?
+  confiancaTipo     Float?
+  criadoEm          DateTime @default(now())
+  expiraEm          DateTime?
+
+  paginas           Pagina[]
+  tarefaDocumentos  TarefaDocumento[]
+  acessos           AcessoDocumento[]
+
+  @@index([donoId])
+}
+
+model Pagina {
+  id              String       @id @default(uuid()) @db.Uuid
+  documentoId     String       @db.Uuid
+  documento       Documento    @relation(fields: [documentoId], references: [id], onDelete: Cascade)
+  numero          Int
+  largura         Int
+  altura          Int
+  estado          EstadoPagina @default(PENDENTE)
+  textoBruto      String?
+  confiancaMedia  Float?
+  processadaEm    DateTime?
+
+  blocos          Bloco[]
+  campos          CampoExtraido[]
+
+  @@unique([documentoId, numero])
+  @@index([estado])
+}
+
+model Bloco {
+  id            String    @id @default(uuid()) @db.Uuid
+  paginaId      String    @db.Uuid
+  pagina        Pagina    @relation(fields: [paginaId], references: [id], onDelete: Cascade)
+  tipo          TipoBloco
+  texto         String
+  confianca     Float
+  x             Float
+  y             Float
+  largura       Float
+  altura        Float
+  ordemLeitura  Int
+
+  @@index([paginaId])
+}
+
+model Gabarito {
+  id                     String   @id @default(uuid()) @db.Uuid
+  donoId                 String   @db.Uuid
+  dono                   User     @relation(fields: [donoId], references: [id])
+  nome                   String
+  tipoDocumento          String
+  limiarConfiancaPadrao  Float    @default(0.75)
+  camposEsperados        Json     // [{ nome, regiaoInteresse?, validacaoEsperada? }, ...]
+  criadoEm               DateTime @default(now())
+
+  tarefas                Tarefa[]
+  camposExtraidos        CampoExtraido[]
+
+  @@index([donoId])
+}
+
+model Tarefa {
+  id                 String       @id @default(uuid()) @db.Uuid
+  donoId             String       @db.Uuid
+  dono               User         @relation(fields: [donoId], references: [id])
+  estado             EstadoTarefa @default(PENDENTE)
+  idioma             String
+  gabaritoId         String?      @db.Uuid
+  gabarito           Gabarito?    @relation(fields: [gabaritoId], references: [id])
+  paginasTotal       Int          @default(0)
+  paginasConcluidas  Int          @default(0)
+  tentativasCount    Int          @default(0)
+  ultimoErro         String?
+  tipoFalha          TipoFalha?
+  criadoEm           DateTime     @default(now())
+  iniciadoEm         DateTime?
+  concluidoEm        DateTime?
+
+  documentos         TarefaDocumento[]
+  tentativas         Tentativa[]
+
+  @@index([donoId])
+  @@index([estado])
+}
+
+model TarefaDocumento {
+  id           String    @id @default(uuid()) @db.Uuid
+  tarefaId     String    @db.Uuid
+  tarefa       Tarefa    @relation(fields: [tarefaId], references: [id], onDelete: Cascade)
+  documentoId  String    @db.Uuid
+  documento    Documento @relation(fields: [documentoId], references: [id], onDelete: Cascade)
+  ordem        Int
+
+  @@unique([tarefaId, documentoId])
+}
+
+model CampoExtraido {
+  id             String    @id @default(uuid()) @db.Uuid
+  paginaId       String    @db.Uuid
+  pagina         Pagina    @relation(fields: [paginaId], references: [id], onDelete: Cascade)
+  gabaritoId     String?   @db.Uuid
+  gabarito       Gabarito? @relation(fields: [gabaritoId], references: [id])
+  nome           String
+  valorExtraido  String?
+  valorRevisado  String?
+  confianca      Float
+  abaixoDoLimiar Boolean   @default(false)
+  revisadoPor    String?
+  revisadoEm     DateTime?
+  x              Float?
+  y              Float?
+  largura        Float?
+  altura         Float?
+
+  @@index([paginaId])
+  @@index([abaixoDoLimiar])
+}
+
+model Tentativa {
+  id           String    @id @default(uuid()) @db.Uuid
+  tarefaId     String    @db.Uuid
+  tarefa       Tarefa    @relation(fields: [tarefaId], references: [id], onDelete: Cascade)
+  sequencial   Int
+  iniciadaEm   DateTime  @default(now())
+  encerradaEm  DateTime?
+  erro         String?
+  duracaoMs    Int?
+
+  @@index([tarefaId])
+}
+
+// ───────────────────────── Auth (chaves de API) ─────────────────────────
+
+model ChaveApi {
+  id           String      @id @default(uuid()) @db.Uuid
+  donoId       String      @db.Uuid
+  dono         User        @relation(fields: [donoId], references: [id])
+  hash         String      @unique
+  prefixo      String
+  escopo       EscopoChave @default(LEITURA)
+  ativa        Boolean     @default(true)
+  ultimoUsoEm  DateTime?
+  criadaEm     DateTime    @default(now())
+  revogadaEm   DateTime?
+  revogadaPor  String?
+
+  @@index([donoId])
+}
+
+// Trilha de acesso ao arquivo original (seção 5.4 do RFP): documentos
+// digitalizados costumam conter dados pessoais, então cada download é
+// registrado — inclusive qual chave foi usada, quando presente.
+model AcessoDocumento {
+  id           String    @id @default(uuid()) @db.Uuid
+  documentoId  String    @db.Uuid
+  documento    Documento @relation(fields: [documentoId], references: [id], onDelete: Cascade)
+  donoId       String    @db.Uuid
+  dono         User      @relation(fields: [donoId], references: [id])
+  chaveId      String?   @db.Uuid // null quando o acesso foi via sessão, não chave de API
+  acessadoEm   DateTime  @default(now())
+
+  @@index([documentoId])
+}
+
+model Webhook {
+  id        String            @id @default(uuid()) @db.Uuid
+  donoId    String            @db.Uuid
+  dono      User              @relation(fields: [donoId], references: [id])
+  url       String
+  eventos   EventoWebhook[]
+  segredo   String
+  ativo     Boolean           @default(true)
+  criadoEm  DateTime          @default(now())
+
+  entregas  EntregaWebhook[]
+
+  @@index([donoId])
+}
+
+model EntregaWebhook {
+  id             String        @id @default(uuid()) @db.Uuid
+  webhookId      String        @db.Uuid
+  webhook        Webhook       @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  evento         EventoWebhook
+  // Id do recurso (tarefa, página ou campo, conforme `evento`) que disparou
+  // a entrega — o MS-B usa para saber o que já foi notificado (dedup do
+  // poller) e para reenviar o mesmo payload manualmente. Adição sobre a
+  // seção 9 do RFP, justificada no README do MS-B.
+  recursoId      String        @db.Uuid
+  payload        Json
+  tentativa      Int
+  codigoResposta Int?
+  corpoResposta  String?
+  duracaoMs      Int?
+  entregueEm     DateTime      @default(now())
+
+  @@unique([webhookId, evento, recursoId, tentativa])
+  @@index([webhookId])
+  @@index([recursoId])
+}
