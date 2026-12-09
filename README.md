@@ -7,163 +7,154 @@ Web Services · 4º semestre · CST em Análise e Desenvolvimento de Sistemas ·
 |---|---|
 | **RFP de referência** | [WS-11 — API de Reconhecimento Óptico de Caracteres](docs/RFP.md) |
 | **Microserviço** | MS-C — WebSocket |
-| **Tecnologias** | WebSocket (`ws` ou Socket.IO) · autorização por canal |
+| **Tecnologias** | Node.js · `ws` · Prisma/PostgreSQL · BetterAuth (só validação) |
 | **Eixo do projeto** | Processamento assíncrono |
 | **Repositórios do projeto** | [`ms-a-rest`](../ms-a-rest) · [`ms-b-graphql`](../ms-b-graphql) · `ms-c-websocket` (este) |
 
-> **Documento de referência**
->
-> O RFP completo está versionado neste repositório em [`docs/RFP.md`](docs/RFP.md).
-> Ele descreve **o que** o serviço deve fazer, não **como** implementar — as decisões de projeto
-> são responsabilidade de quem desenvolve e fazem parte da avaliação.
+> O RFP descreve **o que** o serviço deve fazer, não **como**. As decisões de projeto estão
+> justificadas na seção "Decisões de projeto" abaixo.
 
----
-
-## Responsabilidade deste repositório
-
-Transmite o progresso página a página e o texto reconhecido conforme fica pronto, sem esperar a tarefa inteira.
-
----
-
-## MS-C — WebSocket
-
-Serviço de tempo real. O cliente se inscreve em uma tarefa e passa a receber o progresso página a página, incluindo o texto reconhecido conforme fica pronto, sem precisar consultar o estado repetidamente.
-
-### 7.1 Canais e mensagens
-
-| Canal | Conteúdo transmitido |
-|---|---|
-| `tarefa:{id}` | Etapa atual, página em processamento, texto e confiança de cada página concluída, conclusão ou erro |
-| `cliente:{id}` | Todos os eventos das tarefas do cliente autenticado — para painéis de acompanhamento |
-| `andamento` | Tarefas pendentes e em processamento no serviço, com o ritmo de páginas processadas |
-| `revisao:{clienteId}` | Campos que caíram abaixo do limiar e entraram na esteira de revisão humana |
-
-```
-// exemplo de mensagem no canal tarefa:{id}
-{
-  "evento": "tarefa.pagina_concluida",
-  "tarefaId": "clx7k2p9a0001",
-  "etapa": "reconhecimento",
-  "pagina": 8,
-  "paginasTotal": 32,
-  "progresso": 25,
-  "confiancaPagina": 0.91,
-  "camposDuvidosos": [
-    { "nome": "cnpj", "valor": "12.345.678/OOO1-95", "confianca": 0.58 }
-  ],
-  "previa": "NOTA FISCAL DE SERVICOS ELETRONICA — No 0000482",
-  "em": "2026-09-15T14:32:07.412Z"
-}
-```
-
-### 7.2 Requisitos
-
-- Autenticação no momento do handshake — conexão sem sessão válida é recusada.
-- Autorização por canal: um cliente não recebe eventos de tarefa que não é sua; o canal de revisão exige o papel de revisor.
-- Salas ou canais, com inscrição e cancelamento de inscrição.
-- Reconexão com recuperação do estado atual ao reconectar — o cliente recebe o progresso consolidado e as páginas concluídas durante a queda, não apenas as próximas.
-- A aplicação publica os eventos sem depender de haver alguém conectado: se ninguém estiver ouvindo, o processamento continua e o estado permanece consultável.
-- **Demonstrável sem interface própria:** a conexão, a inscrição em canal e o recebimento de eventos devem ser verificáveis por ferramenta de linha de comando (por exemplo `wscat`) ou por cliente de teste que suporte WebSocket. Não é exigida página HTML nem qualquer front-end.
-
----
-
-## Contexto do produto
-
-Um escritório de contabilidade recebe todo mês milhares de notas fiscais, comprovantes e recibos — alguns em PDF nativo, a maioria como foto tirada de celular, torta, com sombra e dedo no canto. Uma financeira precisa ler CNH e comprovante de residência para abrir cadastro. Um hospital digitaliza prontuários antigos. Todos precisam da mesma coisa: transformar imagem em **texto e campos estruturados**, com uma indicação honesta de quanto se pode confiar em cada valor lido.
-
-A dificuldade central é que **reconhecimento óptico é caro e lento**. Processar um lote de trezentas páginas digitalizadas, aplicar correção de inclinação, binarizar, segmentar regiões e reconhecer caracteres consome segundos ou minutos por página. Nada disso cabe no tempo de uma requisição HTTP: o cliente receberia timeout, e o pior — se o servidor reiniciasse no meio, o trabalho estaria perdido sem deixar rastro. O serviço precisa aceitar o pedido, devolver imediatamente um identificador e processar em segundo plano, resistindo a falhas.
-
-Há ainda um agravante: OCR **erra**, e erra de forma silenciosa. Um "0" vira "O", um "1" vira "l", um CNPJ sai com um dígito trocado. Devolver apenas o texto extraído, sem informar o nível de confiança por campo e sem permitir que campos duvidosos sejam revisados por uma pessoa, transforma um erro de leitura em um erro de negócio irreversível.
-
-Construir uma **API de extração de texto e dados estruturados** consumida por outros sistemas (B2B). O cliente envia imagens ou documentos digitalizados, escolhe o idioma e o modelo de extração, acompanha o progresso e recupera texto bruto, blocos posicionados e campos estruturados com confiança — sem nunca manter uma conexão HTTP aberta esperando.
-
-### Operações e recursos centrais
-
-| Recurso / operação | Descrição | Entrada → Saída |
-|---|---|---|
-| `documento` | Arquivo enviado (imagem ou PDF digitalizado), decomposto em páginas | arquivo → N páginas |
-| `extrair_texto` | Reconhecimento de texto corrido, com blocos, linhas e palavras posicionados por coordenada | página → texto + blocos |
-| `extrair_campos` | Extração guiada por gabarito: cada campo do gabarito recebe valor e confiança própria | página + gabarito → JSON de campos |
-| `detectar_tabela` | Identificação de estruturas tabulares, devolvendo linhas e colunas | página → matriz de células |
-| `pre_processar` | Correção de inclinação, recorte de bordas, remoção de ruído e binarização antes do reconhecimento | página → página tratada |
-| `classificar` | Identificação automática do tipo de documento para escolher o gabarito adequado | página → tipo + confiança |
-| `revisar` | Correção humana de campos abaixo do limiar de confiança, preservando o valor original | campo → campo revisado |
-
-> **Escopo do reconhecimento**
->
-> Bibliotecas e motores de OCR podem ser usados livremente — implementar reconhecimento óptico do zero não é o objetivo da disciplina, e um motor simulado com atraso artificial e confiança sintética é aceitável desde que declarado. O que está sendo avaliado é a **arquitetura do serviço em volta**: execução fora do ciclo da requisição, retentativa, estado, notificação, documentação e contrato.
-
----
-
-## Marcos de entrega que envolvem este repositório
-
-| Etapa | Marco | O que deve estar funcionando |
-|---|---|---|
-| **5** | MS-C — WebSocket | Progresso ao vivo página a página, autorização por canal e cliente de demonstração |
-| **6** | Integração | Os três serviços operando juntos, com demonstração de processamento fora do ciclo da requisição, retomada por página e limpeza de tarefa interrompida na subida |
-| **7** | Apresentação | Demonstração funcional ponta a ponta |
-
-Os marcos completos do projeto estão na seção 11 do [RFP](docs/RFP.md).
-
----
-
-## Stack obrigatória
-
-Definida pela ementa da disciplina. Desvios precisam de autorização prévia do professor.
-
-| Camada | Tecnologia |
-|---|---|
-| Runtime | Node.js |
-| API REST | Express |
-| Persistência | Prisma ORM sobre PostgreSQL |
-| Autenticação | BetterAuth com adapter Prisma |
-| Validação | Zod |
-| Documentação | Open-API 3.x + Swagger UI |
-| GraphQL | Servidor GraphQL à escolha, com resolvers sobre Prisma |
-| WebSocket | `ws` ou Socket.IO |
-| Ambiente | Docker Compose subindo a aplicação e o PostgreSQL |
-| Versionamento | Git — repositório com commits ao longo do semestre, não um envio único |
-
----
+**Responsabilidade deste repositório:** transmitir o progresso das tarefas página a página, com o
+texto reconhecido conforme fica pronto, sem o cliente precisar consultar. Lê o **mesmo Postgres** do
+MS-A (que cria as tarefas e roda as migrations) e **nunca escreve** no domínio.
 
 ## Como executar
 
-> Preencher durante o desenvolvimento. O RFP exige que o serviço suba **com um comando,
-> a partir deste README, em máquina limpa**.
+**Isolado** (sobe o próprio Postgres e aplica as migrations):
 
 ```bash
-cp .env.example .env      # variáveis de ambiente
-docker compose up -d      # aplicação + PostgreSQL
-npx prisma migrate deploy # migrations
-npm run seed              # massa de teste
+cp .env.example .env        # BETTER_AUTH_SECRET deve ser igual ao do MS-A
+docker compose up --build   # Postgres (porta 5434) + migrations + MS-C
+```
+
+O banco sobe vazio: quem cria usuários, chaves e tarefas é o MS-A. Para demonstrar o MS-C **sozinho**
+(cada serviço é avaliado isoladamente), há um simulador que faz o papel do MS-A: cria usuários, chaves
+e uma tarefa e vai concluindo as páginas aos poucos. Ele **não faz parte do serviço**.
+
+```bash
+# outro terminal, com o MS-C isolado no ar (do lado de fora do Docker o banco está na porta 5434)
+DATABASE_URL="postgresql://ws11:ws11@localhost:5434/ws11_ocr?schema=public" npm run simular
+```
+
+O simulador imprime as chaves, o id da tarefa e os comandos do cliente de demonstração. Com o papel
+`revisor` dá para ver os quatro canais; com a outra chave, a recusa por posse e por papel.
+
+**Integrado ao MS-A** (mesmo banco, sem migrations aqui):
+
+```bash
+# .env: DATABASE_URL igual ao do MS-A (…@localhost:5432/ws11_ocr)
+npm install
+npx prisma generate          # NÃO rode migrate: o MS-A já criou as tabelas
+npm run dev
 ```
 
 | Item | Onde |
 |---|---|
-| Endpoint WebSocket | `ws://localhost:PORTA` |
-| Cliente de demonstração | a documentar |
+| WebSocket | `ws://localhost:3002` |
+| Saúde | `GET http://localhost:3002/saude` |
+| Cliente de demonstração | `node scripts/cliente.mjs <chave> <canal>` (veja "Demonstração sem interface") |
+| Simulador de processamento | `npm run simular` (só para demonstrar o MS-C isolado) |
 
----
+`prisma/schema.prisma` e `prisma/migrations` são **cópias** das do MS-A. Variáveis: `.env.example`.
 
-## Entregáveis e regras
+## Demonstração sem interface (seção 7.2)
 
-1. **Repositório Git** com os três microserviços e histórico de commits.
-2. **Especificação Open-API** versionada no repositório e servida via Swagger UI.
-3. **Docker Compose** que sobe aplicação e banco.
-4. **README** com instruções de instalação, variáveis de ambiente, comandos de migration e seed.
-5. **Massa de teste** (seed) com documentos de exemplo, gabaritos e tarefas em todos os estados, incluindo falho e expirado.
-6. **Apresentação** com demonstração funcional ponta a ponta.
+```bash
+# 1) com um cliente de linha de comando (wscat)
+npx wscat -c ws://localhost:3002 -H "Authorization: Bearer <chave-de-api>"
+> {"acao":"inscrever","canal":"tarefa:<id-da-tarefa>"}
 
-> **Independência entre projetos**
->
-> Cada serviço é avaliado **isoladamente**. Toda entrada externa precisa ser demonstrável pelo Swagger, por `curl` ou por massa de teste própria. Integração com o projeto de colega, se houver, é **bônus opcional** e jamais pode ser pré-requisito da apresentação.
+# 2) com o cliente de teste do projeto: reconecta sozinho e pede só o que perdeu
+node scripts/cliente.mjs <chave-de-api> tarefa:<id> cliente:<id-do-dono> andamento
+```
 
-- Trabalho **individual**. Discussão entre colegas é bem-vinda; código compartilhado, não.
-- Repositório Git com histórico distribuído ao longo do semestre. Commit único na véspera é penalizado.
-- Uso de assistentes de IA é permitido, mas o aluno precisa **explicar qualquer trecho** do próprio código quando questionado na apresentação.
-- Bibliotecas de terceiros são livres para a tarefa-fim (motor de OCR, tratamento de imagem, leitura de PDF). O que não pode é terceirizar a arquitetura do serviço — a execução fora do ciclo da requisição, o controle de estado e a retentativa são de autoria própria.
-- É obrigatório existir um modo de execução capaz de **forçar falha e lentidão** no motor de reconhecimento, para demonstrar retentativa, falha permanente e retomada por página na apresentação.
-- O serviço deve subir com um comando, a partir do README, em máquina limpa.
+Para ver progresso ao vivo: inscreva-se na tarefa e, em outro terminal, crie a tarefa no MS-A
+(arquivos com `__lento__` no nome dão tempo de acompanhar). Sessão por cookie também funciona:
+`-H "Cookie: better-auth.session_token=..."`.
+
+## Protocolo
+
+Cliente → servidor (JSON): `{"acao":"inscrever","canal":"...","apos":N}` · `{"acao":"cancelar","canal":"..."}` · `{"acao":"ping"}`.
+
+| Canal | Conteúdo | Quem pode |
+|---|---|---|
+| `tarefa:{id}` | etapa, página em processamento, texto e confiança de cada página concluída, conclusão ou erro | dono da tarefa |
+| `cliente:{id}` | todos os eventos das tarefas do cliente (painel) | o próprio cliente |
+| `andamento` | tarefas pendentes/em processamento e ritmo de páginas | o próprio cliente |
+| `revisao:{id}` | campos que entraram (ou saíram) da esteira de revisão humana | papel `revisor`, só do próprio cliente |
+
+Servidor → cliente: `conectado`, `inscrito`, `inscricao_cancelada`, `pong`, `erro` (com `codigo`),
+`encerrado`, e os eventos de domínio: `tarefa.estado` (estado consolidado ao inscrever),
+`tarefa.pagina_concluida` (formato do exemplo da seção 7.1), `tarefa.pendente|iniciada|concluida|
+revisao_pendente|falhou|expirada|cancelada`, `cliente.estado`, `andamento.atualizado`,
+`revisao.fila|campo_pendente|campo_resolvido`.
+
+Códigos de `erro`: `mensagem_invalida`, `acao_desconhecida`, `canal_invalido`, `canal_inexistente`,
+`proibido`, `limite_de_canais`, `indisponivel`.
+
+## Autenticação e autorização
+
+- **No handshake:** a credencial (chave `Authorization: Bearer` ou cookie de sessão) é validada **antes
+  do upgrade**. Sem credencial válida o cliente recebe `401` HTTP e nenhuma conexão WebSocket existe.
+- **Por canal:** posse e papel são checagens independentes. Canal de recurso alheio responde
+  `canal_inexistente` (não revela que existe, como o 404 do REST); `revisao:` sem o papel responde `proibido`.
+- **Revogação:** a cada `WS_REVALIDAR_MS` (3 s) a credencial de cada conexão aberta é conferida de novo.
+  Chave revogada ou sessão encerrada derruba a conexão com o código de fechamento `4401`.
+
+## Reconexão
+
+Ao inscrever-se em `tarefa:{id}`, o servidor envia `tarefa.estado` com o progresso consolidado e as
+páginas já concluídas **lidas do banco**, então vale também depois de uma queda do cliente ou do MS-C.
+Com `"apos": N` o cliente pede só as páginas depois da N-ésima (a última que viu).
+
+## Decisões de projeto
+
+- **Sem fila (seção 8.1):** o MS-A não conhece o MS-C. A cada `WS_POLL_MS` (1 s) um *observador* lê no
+  Postgres **só o que há alguém ouvindo**, compara com a foto anterior e publica as diferenças. O
+  processamento não depende de haver conectados, e o estado continua consultável.
+- **Páginas antes da transição:** `tarefa.concluida` (etc.) só sai depois das `pagina_concluida` que a
+  antecedem. A entrega é **pelo menos uma vez**: uma página pode vir no snapshot e de novo ao vivo;
+  `pagina` permite deduplicar.
+- **Uma mensagem por vez em cada conexão:** várias inscrições enviadas em sequência passariam todas
+  pela conferência do limite de canais antes de qualquer uma ser gravada.
+- **Injeção de dependências:** `criarServidor` recebe a identidade e a fonte de dados; só
+  `eventos/fonte-prisma.ts` e `lib/identidade-prisma.ts` conhecem o Prisma. É o que permite testar o
+  protocolo inteiro sem banco.
+
+## Testes
+
+`npm test` sobe o servidor real com identidade e banco **falsos** e cobre: recusa no handshake,
+autorização por canal, estado consolidado, eventos ao vivo, reconexão com `apos`, fila de revisão,
+andamento, limite de canais, ordenação de mensagens e revogação. **Não** exercita o Prisma nem o
+BetterAuth reais: isso é validado rodando contra o MS-A.
+
+## Limitações conhecidas
+
+- `andamento` é escopado ao cliente autenticado (o RFP diz "no serviço"): contagens globais revelariam
+  a carga de outros clientes.
+- No painel `cliente:{id}`, eventos de página dentro do primeiro intervalo de varredura após a inscrição
+  podem não chegar; o estado consolidado vem no snapshot.
+- Com várias instâncias do MS-C, cada uma varre o banco por conta própria. O custo de ler as páginas
+  cresce com o tamanho do documento (o texto é lido sempre que o contador de páginas muda).
+
+## Estrutura
+
+```
+src/
+  main.ts                    # ponto de entrada (Prisma + BetterAuth reais)
+  servidor.ts                # HTTP + WebSocket, handshake, revalidação, heartbeat
+  hub.ts                     # conexões, inscrições, autorização, entrega
+  canais.ts                  # formato e autorização dos canais
+  eventos/
+    mensagens.ts             # montagem das mensagens e transições de estado
+    observador.ts            # varredura do banco -> eventos
+    fonte-prisma.ts          # leitura do banco (única que usa Prisma)
+  lib/                       # auth (validação), chaves, cliente Prisma, identidade-prisma
+scripts/cliente.mjs          # cliente de demonstração com reconexão
+scripts/simular.ts           # simula o processamento do MS-A (só demonstração isolada)
+test/protocolo.test.ts
+prisma/                      # schema e migrations (cópias do MS-A)
+```
 
 ---
 
