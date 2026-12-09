@@ -11,7 +11,7 @@ services:
     volumes:
       - ws11_ms_c_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ws11}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ws11} -d ${POSTGRES_DB:-ws11_ocr}"]
       interval: 5s
       timeout: 5s
       retries: 10
